@@ -213,44 +213,23 @@ class GeminiClient:
         except Exception as e:
             msg = str(e)
             if "NOT_FOUND" in msg or "not available" in msg or "404" in msg:
-                # attempt to list models and pick an alternative gemini model
-                try:
-                    candidates = []
-                    if hasattr(self.client, "models") and hasattr(self.client.models, "list"):
-                        for m in self.client.models.list():
-                            # model object may have 'name' or 'id' or 'model' or display_name
-                            mid = None
-                            if hasattr(m, 'name'):
-                                mid = getattr(m, 'name')
-                            elif hasattr(m, 'id'):
-                                mid = getattr(m, 'id')
-                            elif hasattr(m, 'model'):
-                                mid = getattr(m, 'model')
-                            elif hasattr(m, 'display_name'):
-                                mid = getattr(m, 'display_name')
-                            elif isinstance(m, str):
-                                mid = m
-                            if mid:
-                                candidates.append(str(mid))
-                    # prefer non-lite, non-flash gemini variants
-                    alt = None
-                    gemini_candidates = [c for c in candidates if 'gemini' in c.lower()]
-                    for c in gemini_candidates:
-                        if 'lite' not in c.lower() and 'flash' not in c.lower():
-                            alt = c
-                            break
-                    if not alt and gemini_candidates:
-                        alt = gemini_candidates[0]
-                    if not alt and candidates:
-                        alt = candidates[0]
-                    if alt:
-                        try:
-                            resp, used_model = self._caller(model=alt, prompt=prompt, **kwargs)
-                            return resp, used_model
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
+                # attempt to iterate all discovered candidate models and try them
+                tried = []
+                candidates = getattr(self, "available_models", []) or []
+                for alt in candidates:
+                    if not alt or alt == model:
+                        continue
+                    tried.append(alt)
+                    try:
+                        resp, used_model = self._caller(model=alt, prompt=prompt, **kwargs)
+                        return resp, used_model
+                    except Exception as e2:
+                        # if still NOT_FOUND continue to next candidate
+                        continue
+                # nothing worked
+                raise RuntimeError(
+                    f"No accessible Gemini model found for this API key. Tried model '{model}' and candidates: {candidates}. Last error: {msg}"
+                )
             raise
 
     def _discover_models(self):
@@ -279,21 +258,62 @@ class GeminiClient:
             except Exception:
                 pass
         self.available_models = candidates
-        # prefer a non-lite non-flash gemini
+        # expose discovered models
+        # Allow an explicit preferred model via env var, otherwise prefer known-working flash models
         default = None
-        gemini_candidates = [c for c in candidates if 'gemini' in c.lower()]
-        for c in gemini_candidates:
-            if 'lite' not in c.lower() and 'flash' not in c.lower():
-                default = c
-                break
-        if not default and gemini_candidates:
-            default = gemini_candidates[0]
+        pref = os.getenv("PREFERRED_MODEL")
+        if pref:
+            # prefer exact match first, then substring match
+            for c in candidates:
+                if c == pref:
+                    default = c
+                    break
+            if not default:
+                for c in candidates:
+                    if pref.lower() in c.lower():
+                        default = c
+                        break
+
+        if not default:
+            # Common preferred names (try full identifiers and short forms)
+            preferred_names = [
+                "models/gemini-flash-latest",
+                "gemini-flash-latest",
+                "models/gemini-2.5-flash",
+                "gemini-2.5-flash",
+                "models/gemini-2.5-flash-lite",
+                "gemini-2.5-flash-lite",
+            ]
+            for name in preferred_names:
+                for c in candidates:
+                    if name in str(c).lower():
+                        default = c
+                        break
+                if default:
+                    break
+
+        # Fallback: prefer any non-lite gemini, otherwise first candidate
+        if not default:
+            gemini_candidates = [c for c in candidates if 'gemini' in str(c).lower()]
+            for c in gemini_candidates:
+                if 'lite' not in str(c).lower():
+                    default = c
+                    break
         if not default and candidates:
             default = candidates[0]
+
         self.default_model = default
 
 
-def generate_for_prompt(client: GeminiClient, prompt_row: Dict[str, Any], max_retries=5, base_delay=2.0):
+def generate_for_prompt(client: GeminiClient, prompt_row: Dict[str, Any], max_retries=10, base_delay=2.0):
+    """Generate an essay for a single prompt with quota-aware retries.
+
+    - Honors explicit RetryInfo-like delays reported in error messages (e.g. '51s').
+    - Uses exponential backoff when no explicit retry delay is present.
+    - Retries on transient errors and RESOURCE_EXHAUSTED (429) until max_retries.
+    """
+    import re
+
     prompt_id = prompt_row["prompt_id"]
     user_prompt = prompt_row["prompt"]
     full_prompt = PROMPT_INSTRUCTION + "\n\nPrompt:\n" + user_prompt
@@ -305,16 +325,36 @@ def generate_for_prompt(client: GeminiClient, prompt_row: Dict[str, Any], max_re
             text = safe_extract_text(resp)
             if not text:
                 raise RuntimeError("No text found in SDK response")
-            # return both text and the model actually used
             return text.strip(), used_model
         except KeyboardInterrupt:
             raise
         except Exception as e:
             attempt += 1
-            if attempt > max_retries:
-                raise
-            sleep_time = base_delay * (2 ** (attempt - 1))
-            time.sleep(sleep_time)
+            msg = str(e)
+            # Try to extract an explicit retry delay from the error text, e.g. 'retry in 51.38s' or 'retryDelay': '51s'
+            retry_seconds = None
+            # Look for patterns like 'retry in 51.381601443s' or 'retryDelay': '51s'
+            m = re.search(r"retry[^0-9\n\r]{0,10}([0-9]+(?:\.[0-9]+)?)s", msg, flags=re.IGNORECASE)
+            if not m:
+                m = re.search(r"retryDelay[^0-9\n\r]{0,20}([0-9]+(?:\.[0-9]+)?)s", msg, flags=re.IGNORECASE)
+            if m:
+                try:
+                    retry_seconds = float(m.group(1))
+                except Exception:
+                    retry_seconds = None
+
+            if retry_seconds is not None:
+                sleep_time = max(retry_seconds, base_delay)
+                log_event(prompt_id, "retry", f"attempt={attempt} retry_delay={sleep_time}s err={msg}")
+                time.sleep(sleep_time)
+            else:
+                # Fallback exponential backoff
+                if attempt > max_retries:
+                    # re-raise the last exception after exhausting attempts
+                    raise
+                sleep_time = base_delay * (2 ** (attempt - 1))
+                log_event(prompt_id, "retry", f"attempt={attempt} backoff={sleep_time}s err={msg}")
+                time.sleep(sleep_time)
 
 
 def append_output_row(row: Dict[str, Any], output_csv_path: str):
