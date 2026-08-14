@@ -1,0 +1,5 @@
+.env
+__pycache__/
+*.pyc
+ai_admissions_essays.csv
+generation_log.txt
