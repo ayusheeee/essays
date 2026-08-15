@@ -3,8 +3,9 @@ import argparse
 import csv
 import os
 import sys
+import threading
 import time
-import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -17,7 +18,7 @@ load_dotenv()
 INPUT_CSV = os.path.join(os.path.dirname(__file__), "500_admissions_prompts.csv")
 OUTPUT_CSV = os.path.join(os.path.dirname(__file__), "ai_admissions_essays.csv")
 LOG_FILE = os.path.join(os.path.dirname(__file__), "generation_log.txt")
-MODEL_NAME = "gemini-2.5-flash-lite"
+MODEL_NAME = "gemini-flash-lite-latest"
 LABEL = "AI"
 PROMPT_INSTRUCTION = (
     "Write an original college admissions essay responding to the given prompt.\n\n"
@@ -34,11 +35,16 @@ PROMPT_INSTRUCTION = (
 )
 
 
+_log_lock = threading.Lock()
+_write_lock = threading.Lock()
+
+
 def log_event(prompt_id: Any, status: str, message: str = ""):
     ts = datetime.utcnow().isoformat() + "Z"
     line = f"{ts}\t{prompt_id}\t{status}\t{message}\n"
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(line)
+    with _log_lock:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
 
 
 def safe_extract_text(resp: Any) -> Optional[str]:
@@ -103,84 +109,17 @@ class GeminiClient:
         self._init_sdk()
 
     def _init_sdk(self):
-        # Try a few import styles for the official Google GenAI SDK
-        errors = []
+        # requirements.txt pins 'google-genai', imported as `from google import genai`.
+        # Let real init errors (bad key format, missing package) propagate instead of
+        # being swallowed by a multi-SDK fallback chain.
+        from google import genai
+
+        self.client = genai.Client(api_key=self.api_key)
+        self._caller = self._call_google_genai_client
         try:
-            import google_genai as gg
-
-            # Try client constructor
-            try:
-                self.client = gg.Client(api_key=self.api_key)
-                self._caller = self._call_google_genai_client
-                try:
-                    self._discover_models()
-                except Exception:
-                    pass
-                return
-            except Exception:
-                pass
-            # Try top-level generate
-            try:
-                gg.configure(api_key=self.api_key)
-                self.client = gg
-                self._caller = self._call_generic_generate
-                try:
-                    self._discover_models()
-                except Exception:
-                    pass
-                return
-            except Exception:
-                pass
-        except Exception as e:
-            errors.append(str(e))
-
-        try:
-            from google import genai as ggenai
-
-            try:
-                ggenai.configure(api_key=self.api_key)
-                self.client = ggenai
-                self._caller = self._call_generic_generate
-                try:
-                    self._discover_models()
-                except Exception:
-                    pass
-                return
-            except Exception:
-                pass
-            # Some installs expose a Client class under google.genai
-            try:
-                if hasattr(ggenai, "Client"):
-                    self.client = ggenai.Client(api_key=self.api_key)
-                    self._caller = self._call_google_genai_client
-                    try:
-                        self._discover_models()
-                    except Exception:
-                        pass
-                    return
-            except Exception:
-                pass
-        except Exception as e:
-            errors.append(str(e))
-
-        try:
-            import google.generativeai as gga
-
-            try:
-                gga.configure(api_key=self.api_key)
-                self.client = gga
-                self._caller = self._call_generic_generate
-                try:
-                    self._discover_models()
-                except Exception:
-                    pass
-                return
-            except Exception:
-                pass
-        except Exception as e:
-            errors.append(str(e))
-
-        raise RuntimeError("Could not initialize google-genai SDK. Install 'google-genai' and ensure it's importable. Debug: " + "; ".join(errors))
+            self._discover_models()
+        except Exception:
+            pass
 
     def _call_google_genai_client(self, model: str, prompt: str, **kwargs):
         # The google.genai Client exposes model helpers under `client.models`.
@@ -232,11 +171,12 @@ class GeminiClient:
                                 mid = m
                             if mid:
                                 candidates.append(str(mid))
-                    # prefer non-lite, non-flash gemini variants
+                    # prefer flash/lite gemini variants — they're the ones actually
+                    # available on free-tier/new keys (pro-tier models 404 there)
                     alt = None
                     gemini_candidates = [c for c in candidates if 'gemini' in c.lower()]
                     for c in gemini_candidates:
-                        if 'lite' not in c.lower() and 'flash' not in c.lower():
+                        if 'flash' in c.lower():
                             alt = c
                             break
                     if not alt and gemini_candidates:
@@ -279,11 +219,13 @@ class GeminiClient:
             except Exception:
                 pass
         self.available_models = candidates
-        # prefer a non-lite non-flash gemini
+        # Note: default_model is informational only — generate_for_prompt() always
+        # uses the explicitly configured MODEL_NAME, so this never silently
+        # overrides it with a model the key doesn't actually have access to.
         default = None
         gemini_candidates = [c for c in candidates if 'gemini' in c.lower()]
         for c in gemini_candidates:
-            if 'lite' not in c.lower() and 'flash' not in c.lower():
+            if 'flash' in c.lower():
                 default = c
                 break
         if not default and gemini_candidates:
@@ -293,15 +235,62 @@ class GeminiClient:
         self.default_model = default
 
 
+class SafetyBlockedError(RuntimeError):
+    pass
+
+
+# Errors worth retrying with backoff (transient/server-side/rate-limit).
+RETRYABLE_MARKERS = (
+    "429", "RESOURCE_EXHAUSTED", "500", "502", "503",
+    "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "TIMEOUT",
+)
+# Errors that will fail the same way every time — retrying wastes the time budget.
+TERMINAL_MARKERS = (
+    "SAFETY", "PROHIBITED_CONTENT", "BLOCKED", "PERMISSION_DENIED",
+    "403", "401", "UNAUTHENTICATED", "INVALID_ARGUMENT",
+    "404", "NOT_FOUND",
+)
+
+
+def classify_error(e: Exception) -> str:
+    msg = str(e).upper()
+    if any(m in msg for m in TERMINAL_MARKERS):
+        return "terminal"
+    if any(m in msg for m in RETRYABLE_MARKERS):
+        return "retryable"
+    return "unknown"
+
+
+def check_blocked(resp: Any):
+    """Raise SafetyBlockedError if the response was blocked rather than generated,
+    so the caller can skip it instead of retrying into the same wall."""
+    try:
+        pf = getattr(resp, "prompt_feedback", None)
+        block_reason = getattr(pf, "block_reason", None) if pf else None
+        if block_reason:
+            raise SafetyBlockedError(f"SAFETY_BLOCKED prompt_feedback.block_reason={block_reason}")
+        candidates = getattr(resp, "candidates", None)
+        if candidates:
+            fr_obj = getattr(candidates[0], "finish_reason", None)
+            # finish_reason is typically an Enum (e.g. FinishReason.STOP) — use
+            # .name so we compare "STOP", not "FinishReason.STOP".
+            fr = str(getattr(fr_obj, "name", fr_obj) or "").upper()
+            if fr and fr not in ("STOP", "FINISH_REASON_UNSPECIFIED", "MAX_TOKENS", ""):
+                raise SafetyBlockedError(f"SAFETY_BLOCKED finish_reason={fr}")
+    except SafetyBlockedError:
+        raise
+    except Exception:
+        pass
+
+
 def generate_for_prompt(client: GeminiClient, prompt_row: Dict[str, Any], max_retries=5, base_delay=2.0):
-    prompt_id = prompt_row["prompt_id"]
     user_prompt = prompt_row["prompt"]
     full_prompt = PROMPT_INSTRUCTION + "\n\nPrompt:\n" + user_prompt
     attempt = 0
-    while attempt <= max_retries:
+    while True:
         try:
-            model_to_use = getattr(client, "default_model", None) or MODEL_NAME
-            resp, used_model = client.generate(model=model_to_use, prompt=full_prompt)
+            resp, used_model = client.generate(model=MODEL_NAME, prompt=full_prompt)
+            check_blocked(resp)
             text = safe_extract_text(resp)
             if not text:
                 raise RuntimeError("No text found in SDK response")
@@ -310,20 +299,23 @@ def generate_for_prompt(client: GeminiClient, prompt_row: Dict[str, Any], max_re
         except KeyboardInterrupt:
             raise
         except Exception as e:
+            if classify_error(e) == "terminal":
+                raise
             attempt += 1
             if attempt > max_retries:
                 raise
-            sleep_time = base_delay * (2 ** (attempt - 1))
+            sleep_time = min(base_delay * (2 ** (attempt - 1)), 30.0)
             time.sleep(sleep_time)
 
 
 def append_output_row(row: Dict[str, Any], output_csv_path: str):
-    file_exists = os.path.exists(output_csv_path)
-    with open(output_csv_path, "a", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["prompt_id", "category", "prompt", "essay", "model", "label"])
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row)
+    with _write_lock:
+        file_exists = os.path.exists(output_csv_path)
+        with open(output_csv_path, "a", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=["prompt_id", "category", "prompt", "essay", "model", "label"])
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
 
 
 def main():
@@ -331,7 +323,8 @@ def main():
     parser.add_argument("--test", action="store_true", help="Run in test mode (generate first 3 essays only)")
     parser.add_argument("--input", default=INPUT_CSV, help="Path to input CSV")
     parser.add_argument("--output", default=OUTPUT_CSV, help="Path to output CSV")
-    parser.add_argument("--delay", type=float, default=1.0, help="Seconds to wait between requests")
+    parser.add_argument("--delay", type=float, default=1.0, help="Seconds each worker waits between its own requests")
+    parser.add_argument("--workers", type=int, default=4, help="Concurrent worker threads (lower this if you see repeated 429/RESOURCE_EXHAUSTED errors)")
     args = parser.parse_args()
 
     input_path = args.input
@@ -385,39 +378,84 @@ def main():
 
     failed_ids = []
     generated_word_counts: List[int] = []
+
+    def generate_and_save(row: Dict[str, Any]):
+        pid = row["prompt_id"]
+        essay, used_model = generate_for_prompt(gemini, row)
+        wc = len(essay.split())
+        out_row = {
+            "prompt_id": pid,
+            "category": row["category"],
+            "prompt": row["prompt"],
+            "essay": essay,
+            "model": used_model or MODEL_NAME,
+            "label": LABEL,
+        }
+        append_output_row(out_row, output_path)
+        log_event(pid, "success", f"words={wc}")
+        time.sleep(args.delay)
+        return wc
+
+    # Preflight: run one call synchronously before committing to a full pool of
+    # workers, so a systemic problem (bad key, no model access) fails in seconds
+    # instead of after grinding through hundreds of doomed retries.
+    if to_generate and not args.test:
+        probe_row = to_generate[0]
+        print(f"Preflight check against the API (prompt_id={probe_row['prompt_id']})...")
+        try:
+            wc = generate_and_save(probe_row)
+        except Exception as e:
+            if classify_error(e) == "terminal":
+                print(f"Preflight failed with a non-retryable error — stopping before the full run.\n  {e}")
+                sys.exit(1)
+            print(f"Preflight hit a retryable error ({e}); continuing into the full run.")
+        else:
+            generated_word_counts.append(wc)
+            print(f"Preflight OK — saved prompt_id={probe_row['prompt_id']} (words={wc})")
+            to_generate = to_generate[1:]
+
+    total_remaining = len(to_generate)
+    completed = 0
+    completed_lock = threading.Lock()
+
     try:
-        for idx, row in enumerate(to_generate, 1):
-            pid = row["prompt_id"]
-            cat = row["category"]
-            prompt_text = row["prompt"]
-            print(f"Generating for prompt_id={pid} ({idx}/{len(to_generate)})")
-            try:
-                essay, used_model = generate_for_prompt(gemini, row)
-                # Simple word count
-                wc = len(essay.split())
-                generated_word_counts.append(wc)
-                out_row = {
-                    "prompt_id": pid,
-                    "category": cat,
-                    "prompt": prompt_text,
-                    "essay": essay,
-                    "model": used_model or MODEL_NAME,
-                    "label": LABEL,
-                }
-                append_output_row(out_row, output_path)
-                log_event(pid, "success", f"words={wc}")
-                print(f"Saved prompt_id={pid} (words={wc})")
-                time.sleep(args.delay)
-            except KeyboardInterrupt:
-                print("Interrupted by user. Exiting gracefully.")
-                break
-            except Exception as e:
-                tb = traceback.format_exc()
-                log_event(pid, "failure", str(e))
-                failed_ids.append(pid)
-                print(f"Failed prompt {pid}: {e}")
-                # continue to next
-                continue
+        if args.test or args.workers <= 1:
+            for idx, row in enumerate(to_generate, 1):
+                pid = row["prompt_id"]
+                print(f"Generating for prompt_id={pid} ({idx}/{total_remaining})")
+                try:
+                    wc = generate_and_save(row)
+                    generated_word_counts.append(wc)
+                    print(f"Saved prompt_id={pid} (words={wc})")
+                except KeyboardInterrupt:
+                    print("Interrupted by user. Exiting gracefully.")
+                    break
+                except Exception as e:
+                    log_event(pid, "failure", str(e))
+                    failed_ids.append(pid)
+                    print(f"Failed prompt {pid}: {e}")
+                    continue
+        else:
+            with ThreadPoolExecutor(max_workers=args.workers) as executor:
+                future_to_row = {executor.submit(generate_and_save, row): row for row in to_generate}
+                try:
+                    for future in as_completed(future_to_row):
+                        row = future_to_row[future]
+                        pid = row["prompt_id"]
+                        with completed_lock:
+                            completed += 1
+                            n = completed
+                        try:
+                            wc = future.result()
+                            generated_word_counts.append(wc)
+                            print(f"[{n}/{total_remaining}] Saved prompt_id={pid} (words={wc})")
+                        except Exception as e:
+                            log_event(pid, "failure", str(e))
+                            failed_ids.append(pid)
+                            print(f"[{n}/{total_remaining}] Failed prompt {pid}: {e}")
+                except KeyboardInterrupt:
+                    print("Interrupted by user. Waiting for in-flight requests to finish...")
+                    executor.shutdown(wait=True, cancel_futures=True)
     finally:
         # Summary
         total = len(df)
